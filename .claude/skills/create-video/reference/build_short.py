@@ -11,7 +11,7 @@ OUTPUT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, OUTPUT)
 import build_video as bv  # noqa: E402  (shared TTS, pauses, captions, card timing)
 
-IMAGE = os.path.join(OUTPUT, "images", "00-hook.png")
+IMAGE = os.path.join(OUTPUT, "images", sorted(os.listdir(os.path.join(OUTPUT, "images")))[0])  # first shot of the hook
 WORK = os.path.join(HERE, "work")
 OUT = os.path.join(HERE, "angkor-hook-short.mp4")
 FONT_DIR = "../fonts"  # relative to HERE (ffmpeg runs with HERE as cwd)

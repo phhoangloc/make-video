@@ -5,14 +5,20 @@ Each scene, in order:
 2. Narration ("**Narration:**") is read phrase by phrase, with captions (bottom of the frame).
 3. Retention card ("**Retention beat:**") is shown and read aloud at the end of the scene (if any).
 
+Images: manifest.json lists several shots per scene. Each shot has "scene" (0-based scene number),
+"file", "text" (the part of the narration it illustrates) and "effect". The cut between two shots
+follows that text. Without such a manifest, one image per scene is used in file-name order.
+
 Voice: Edge TTS, deep and slow. Pauses: 0.25 s after a comma, 1.0 s after a full stop, ? or !,
-and 0.6 s at the end of each scene. Background music: ../../../../bmg, looped, low volume, faded.
-Output: video.mp4 (1920x1080, 30 fps, H.264 + AAC), with static scene images (no zoom).
+and 0.6 s at the end of each scene. Background music: ../../../bmg, looped, low volume, faded.
+Output: video.mp4 (1920x1080, 30 fps, H.264 + AAC), with animated (zoom / pan) images.
 """
 import asyncio
+import json
 import os
 import re
 import subprocess
+import sys
 
 import edge_tts
 
@@ -37,6 +43,9 @@ MUSIC_VOLUME = 0.15
 FPS = 30
 W, H = 1920, 1080
 SR = 24000
+ZOOM = 0.12        # how much a shot zooms over its whole length
+PAN_ZOOM = 1.12    # crop margin that a pan travels across
+EFFECTS = ["zoom_in", "pan_right", "zoom_out", "pan_left", "pan_up", "pan_down"]
 
 
 def read_scenes(path):
@@ -204,32 +213,92 @@ def narrate_scene(i, scene, wdir):
     return padded, duration(padded), caps, cards
 
 
+def load_shots(scenes):
+    """Return one list of shots per scene."""
+    path = os.path.join(HERE, "manifest.json")
+    entries = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            entries = json.load(f)
+    if entries and all("scene" in e for e in entries):
+        shots = [[e for e in entries if e["scene"] == i] for i in range(len(scenes))]
+        empty = [i for i, group in enumerate(shots) if not group]
+        missing = [e["file"] for e in entries if not os.path.exists(os.path.join(HERE, e["file"]))]
+        if empty or missing:
+            raise SystemExit(f"Scenes without shots: {empty}. Missing image files: {missing}")
+        return shots
+    images = sorted(f for f in os.listdir(IMAGES) if f.lower().endswith((".png", ".jpg", ".jpeg")))
+    if len(images) != len(scenes):
+        raise SystemExit(f"Mismatch: {len(scenes)} narrated scenes vs {len(images)} images")
+    return [[{"file": f"images/{img}"}] for img in images]
+
+
+def cut_times(shots, caps, total):
+    """Start time of each shot plus the scene end, relative to the scene start.
+    A cut lands where the narration reaches the next shot's text (measured in letters)."""
+    size = lambda text: sum(c.isalnum() for c in text)
+    lengths = [size(sh.get("text", "")) or 1 for sh in shots]
+    spoken = sum(size(t) for _, _, t in caps)
+    times, done = [0.0], 0
+    for length in lengths[:-1]:
+        done += length
+        target, seen = done / sum(lengths) * spoken, 0
+        for start, end, text in caps:
+            if seen + size(text) > target:
+                times.append(start + (end - start) * (target - seen) / size(text))
+                break
+            seen += size(text)
+        else:
+            times.append(caps[-1][1])
+    return times + [total]
+
+
+def animate(image, effect, frames, clip):
+    """Render one still image as a moving shot of exactly `frames` frames."""
+    p = f"on/{max(frames - 1, 1)}"
+    cx, cy = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+    z, x, y = {
+        "zoom_in": (f"1+{ZOOM}*{p}", cx, cy),
+        "zoom_out": (f"{1 + ZOOM}-{ZOOM}*{p}", cx, cy),
+        "pan_right": (PAN_ZOOM, f"(iw-iw/zoom)*{p}", cy),
+        "pan_left": (PAN_ZOOM, f"(iw-iw/zoom)*(1-{p})", cy),
+        "pan_down": (PAN_ZOOM, cx, f"(ih-ih/zoom)*{p}"),
+        "pan_up": (PAN_ZOOM, cx, f"(ih-ih/zoom)*(1-{p})"),
+    }[effect]
+    # zoompan rounds to whole pixels, so work on a 2x frame to avoid jitter
+    vf = (f"scale={W * 2}:{H * 2}:force_original_aspect_ratio=increase,crop={W * 2}:{H * 2},"
+          f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p")
+    run([FFMPEG, "-y", "-i", image, "-vf", vf, "-frames:v", str(frames), "-an",
+         "-c:v", "libx264", "-preset", "medium", "-crf", "20", clip])
+
+
 def main():
+    sys.stdout.reconfigure(errors="replace")  # non-UTF-8 consoles cannot print every heading
     os.makedirs(WORK, exist_ok=True)
 
     scenes = read_scenes(SCRIPT)
-    images = sorted(f for f in os.listdir(IMAGES) if f.endswith(".png"))
-    if len(images) != len(scenes):
-        raise SystemExit(f"Mismatch: {len(scenes)} narrated scenes vs {len(images)} images")
+    shots_by_scene = load_shots(scenes)
 
     os.chdir(HERE)  # subtitle paths below are relative to the output folder
     clip_paths, audio_paths = [], []
     caps_all, cards_all, total_len = [], [], 0.0
-    for i, (scene, img) in enumerate(zip(scenes, images)):
+    for i, (scene, shots) in enumerate(zip(scenes, shots_by_scene)):
         wav, total, caps, cards = narrate_scene(i, scene, WORK)
         audio_paths.append(wav)
+        times = cut_times(shots, caps, total)
+        for j, shot in enumerate(shots):
+            # round on the global timeline so that rounding errors do not add up
+            frames = round((total_len + times[j + 1]) * FPS) - round((total_len + times[j]) * FPS)
+            if frames < 1:
+                raise SystemExit(f"Scene {i}: shot {shot['file']} has no screen time")
+            effect = shot.get("effect") or EFFECTS[len(clip_paths) % len(EFFECTS)]
+            clip = os.path.join(WORK, f"clip_{len(clip_paths):03d}.mp4")
+            animate(os.path.join(HERE, shot["file"]), effect, frames, clip)
+            clip_paths.append(clip)
         caps_all += [(s + total_len, e + total_len, t) for s, e, t in caps]
         cards_all += [(s + total_len, e + total_len, t, st) for s, e, t, st in cards]
         total_len += total
-        clip = os.path.join(WORK, f"clip_{i:02d}.mp4")
-        run([
-            FFMPEG, "-y", "-loop", "1", "-i", os.path.join(IMAGES, img),
-            "-vf", f"scale={W}:{H},format=yuv420p", "-r", str(FPS),
-            "-t", f"{total:.3f}", "-an",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20", clip,
-        ])
-        clip_paths.append(clip)
-        print(f"[{i:02d}] {scene['heading']} -> {img} ({total:.1f}s, {len(cards)} card(s))")
+        print(f"[{i:02d}] {scene['heading']} -> {len(shots)} shot(s), {total:.1f}s, {len(cards)} card(s)")
 
     silent = os.path.join(WORK, "silent.mp4")
     listfile = os.path.join(WORK, "clips.txt")
